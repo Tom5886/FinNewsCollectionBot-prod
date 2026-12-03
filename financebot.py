@@ -72,6 +72,21 @@ US_INDICES = [
     {"name": "标普500", "sina": "gb_inx", "tencent": "usINX", "yahoo": "^GSPC"},
 ]
 
+# 黄金板块：专属 RSS + 现有源里的黄金关键词
+GOLD_FEEDS = [
+    {"name": "Gold-Eagle", "url": "https://www.gold-eagle.com/rss.xml", "lang": "en"},
+    {"name": "Mining.com", "url": "https://www.mining.com/feed/", "lang": "en"},
+]
+GOLD_KEYWORDS = (
+    "黄金", "金价", "现货金", "伦敦金", "纽约金", "沪金", "期金", "金矿", "金条",
+    "黄金etf", "央行购金", "贵金属", "gold", "bullion", "xau", "spot gold",
+    "gold price", "gold miner", "gold miners", "gold etf", "gold etfs",
+    "comex gold", "precious metal", "precious metals",
+)
+GOLD_FEED_SCAN = 30       # 每个黄金源最多扫描多少条（Mining.com 需要关键词过滤）
+MAX_GOLD_CANDIDATES = 12  # 进入 AI 分类的黄金新闻上限
+MAX_GOLD_PER_GROUP = 3    # 利好/利空各展示几条
+
 _openai_client = None
 _newspaper_article = None
 _newspaper_tried = False
@@ -245,6 +260,78 @@ def collect_news():
     return items, analysis_text
 
 
+def _has_gold_keyword(text):
+    if not text:
+        return False
+    lowered = text.casefold()
+    for keyword in GOLD_KEYWORDS:
+        if keyword.isascii():
+            # 英文关键词按单词边界匹配，避免 Goldman 被当成 gold
+            if re.search(rf"\b{re.escape(keyword)}\b", lowered):
+                return True
+        elif keyword in lowered:
+            return True
+    return False
+
+
+def collect_gold_news(general_items, max_items=MAX_GOLD_CANDIDATES):
+    """收集黄金相关新闻：专属源 + 现有源关键词过滤。"""
+    candidates = []
+    seen_titles = set()
+
+    def add(title, source, link, summary, lang, zh_title=""):
+        key = title.casefold()
+        if not title or not link or key in seen_titles:
+            return
+        seen_titles.add(key)
+        candidates.append({
+            "title": title,
+            "zh_title": zh_title,
+            "source": source,
+            "link": link,
+            "summary": (summary or "")[:300],
+            "lang": lang,
+            "sentiment": "",
+            "reason": "",
+        })
+
+    # 先从现有新闻里挑（已经是中文/已翻译的优先）
+    for item in general_items:
+        text = f"{item['title']} {item.get('summary', '')}"
+        if _has_gold_keyword(text):
+            add(item["title"], item["source"], item["link"], item.get("summary", ""),
+                item["lang"], item.get("zh_title", ""))
+
+    for src in GOLD_FEEDS:
+        if len(candidates) >= max_items:
+            break
+        print(f"🥇 正在获取 {src['name']} 的黄金 RSS: {src['url']}")
+        feed = fetch_feed_with_retry(src["url"], retries=2)
+        if not feed:
+            print(f"⚠️ 无法获取 {src['name']} 的黄金 RSS")
+            continue
+
+        kept = 0
+        for entry in feed.entries[:GOLD_FEED_SCAN]:
+            if len(candidates) >= max_items:
+                break
+            title = clean_text(entry.get("title", "")) or "无标题"
+            link = entry.get("link") or entry.get("guid") or ""
+            if not link:
+                continue
+            summary = entry_summary(entry)
+            # Mining.com 是全矿业新闻，只保留含黄金关键词的
+            if src["name"] == "Mining.com" and not _has_gold_keyword(f"{title} {summary}"):
+                continue
+            before = len(candidates)
+            add(title, src["name"], link, summary, src.get("lang", "zh"))
+            if len(candidates) > before:
+                kept += 1
+        print(f"✅ {src['name']} 黄金新闻 +{kept}")
+
+    return candidates[:max_items]
+
+
 # ---------- AI 摘要 ----------
 def summarize(text):
     completion = get_openai_client().chat.completions.create(
@@ -325,6 +412,60 @@ def translate_foreign_items(items, batch_size=8):
             print(f"✅ 翻译完成: 第 {start // batch_size + 1} 批，共 {len(batch)} 条")
         except Exception as exc:
             print(f"⚠️ 翻译失败（第 {start // batch_size + 1} 批）: {type(exc).__name__}: {exc}")
+
+
+# ---------- 黄金新闻分类 ----------
+GOLD_SYSTEM = """你是黄金市场分析师。请逐条判断下列新闻对黄金价格的影响：
+- 利好：可能推动金价上涨
+- 利空：可能压制金价
+- 中性：影响不明确
+英文标题请翻译成简体中文。每条给出一句话理由（不超过 35 字）。
+只输出 JSON：{"items":[{"id":1,"title":"中文标题","sentiment":"利好|利空|中性","reason":"一句话理由"}]}"""
+
+
+def classify_gold_news(items, batch_size=8):
+    """用 DeepSeek 判断黄金新闻是利好/利空/中性，并翻译英文标题。"""
+    if not items:
+        return
+    client = get_openai_client()
+
+    for start in range(0, len(items), batch_size):
+        batch = items[start:start + batch_size]
+        payload = {
+            "items": [
+                {"id": i + 1, "title": it["title"], "summary": it["summary"]}
+                for i, it in enumerate(batch)
+            ]
+        }
+        try:
+            response = client.chat.completions.create(
+                model=DEEPSEEK_MODEL,
+                messages=[
+                    {"role": "system", "content": GOLD_SYSTEM},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                response_format={"type": "json_object"},
+                temperature=0.1,
+                max_tokens=2500,
+            )
+            data = _parse_json(response.choices[0].message.content)
+            for row in data.get("items", []):
+                try:
+                    idx = int(row.get("id", 0)) - 1
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(batch):
+                    sentiment = str(row.get("sentiment", "")).strip()
+                    if sentiment not in ("利好", "利空", "中性"):
+                        sentiment = "中性"
+                    batch[idx]["sentiment"] = sentiment
+                    batch[idx]["reason"] = str(row.get("reason", "")).strip()
+                    zh_title = str(row.get("title", "")).strip()
+                    if zh_title:
+                        batch[idx]["zh_title"] = zh_title
+            print(f"✅ 黄金新闻分类完成: 第 {start // batch_size + 1} 批，共 {len(batch)} 条")
+        except Exception as exc:
+            print(f"⚠️ 黄金新闻分类失败（第 {start // batch_size + 1} 批）: {type(exc).__name__}: {exc}")
 
 
 # ---------- 美股行情 ----------
@@ -470,11 +611,105 @@ def build_us_section(quotes):
     return "\n".join(lines)
 
 
+# ---------- 黄金行情 ----------
+def fetch_gold_quotes():
+    """新浪：伦敦金现货（hf_XAU）与纽约黄金（hf_GC）。"""
+    try:
+        response = requests.get(
+            "https://hq.sinajs.cn/list=hf_XAU,hf_GC",
+            headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn/"},
+            timeout=15,
+        )
+        response.raise_for_status()
+        response.encoding = "gb18030"
+
+        name_map = {"hf_XAU": "现货黄金（伦敦金）", "hf_GC": "纽约黄金（COMEX）"}
+        quotes = []
+        for match in re.finditer(r'var hq_str_(hf_[A-Z]+)="([^"]*)"', response.text):
+            fields = match.group(2).split(",")
+            if len(fields) < 14:
+                continue
+            try:
+                price = float(fields[0])
+                prev = float(fields[7])
+                high = float(fields[4])
+                low = float(fields[5])
+            except (ValueError, IndexError):
+                continue
+            change = price - prev
+            quotes.append({
+                "name": name_map.get(match.group(1), fields[13] or match.group(1)),
+                "price": price,
+                "prev": prev,
+                "change": change,
+                "pct": change / prev * 100 if prev else 0.0,
+                "high": high,
+                "low": low,
+                "time": fields[6],
+            })
+        if quotes:
+            print(f"✅ 黄金价格获取成功，共 {len(quotes)} 个品种")
+            return quotes
+    except Exception as exc:
+        print(f"⚠️ 黄金价格获取失败: {type(exc).__name__}: {exc}")
+    return []
+
+
+def build_gold_section(quotes, items):
+    if not quotes and not items:
+        return ""
+
+    lines = ["## 🥇 黄金", ""]
+    for quote in quotes:
+        arrow = "▲" if quote["pct"] > 0 else ("▼" if quote["pct"] < 0 else "—")
+        line = (
+            f"- **{quote['name']}**  {quote['price']:,.2f}  "
+            f"{arrow} {quote['pct']:+.2f}%（{quote['change']:+,.2f}）"
+        )
+        if quote.get("high") and quote.get("low"):
+            line += f"　高 {quote['high']:,.2f} / 低 {quote['low']:,.2f}"
+        lines.append(line)
+    if quotes and quotes[0].get("time"):
+        lines.append("")
+        lines.append(f"> 金价数据时间：{quotes[0]['time']}（北京时间）")
+
+    positive = [it for it in items if it.get("sentiment") == "利好"][:MAX_GOLD_PER_GROUP]
+    negative = [it for it in items if it.get("sentiment") == "利空"][:MAX_GOLD_PER_GROUP]
+    neutral = [it for it in items if it.get("sentiment") == "中性"]
+
+    def render(group):
+        rows = []
+        for item in group:
+            title = item.get("zh_title") or item["title"]
+            reason = item.get("reason", "")
+            suffix = f" —— {reason}" if reason else ""
+            rows.append(f"- {title}{suffix}（{item['source']}）")
+        return rows
+
+    if positive:
+        lines += ["", "### 利好金价"] + render(positive)
+    if negative:
+        lines += ["", "### 利空金价"] + render(negative)
+
+    if not positive and not negative:
+        fallback = neutral[:MAX_GOLD_PER_GROUP] or items[:MAX_GOLD_PER_GROUP]
+        if fallback:
+            lines += ["", "### 黄金相关新闻"]
+            lines += [
+                f"- {it.get('zh_title') or it['title']}（{it['source']}）"
+                for it in fallback
+            ]
+
+    return "\n".join(lines)
+
+
 # ---------- 拼装与推送 ----------
-def build_message(today_str, summary, us_section, items):
+def build_message(today_str, summary, us_section, gold_section, items):
     parts = [f"📅 **{today_str} 财经新闻摘要**\n", f"✍️ **今日分析总结：**\n{summary}\n"]
     if us_section:
         parts.append(us_section + "\n")
+    if gold_section:
+        parts.append(gold_section + "\n")
 
     for category in RSS_FEEDS:
         category_items = [it for it in items if it["category"] == category]
@@ -538,6 +773,15 @@ def main():
         except Exception as exc:
             print(f"⚠️ 翻译整体失败，外语新闻保留英文标题: {type(exc).__name__}: {exc}")
 
+    gold_quotes = fetch_gold_quotes()
+    gold_items = collect_gold_news(items)
+    if gold_items:
+        try:
+            classify_gold_news(gold_items)
+        except Exception as exc:
+            print(f"⚠️ 黄金新闻分类整体失败: {type(exc).__name__}: {exc}")
+    gold_section = build_gold_section(gold_quotes, gold_items)
+
     if analysis_text.strip():
         try:
             summary = summarize(analysis_text)
@@ -547,7 +791,7 @@ def main():
     else:
         summary = "（今日未获取到新闻内容）"
 
-    final_message = build_message(today_str, summary, us_section, items)
+    final_message = build_message(today_str, summary, us_section, gold_section, items)
     send_to_wechat(title=f"📌 {today_str} 财经新闻摘要", content=final_message, keys=keys)
 
 
